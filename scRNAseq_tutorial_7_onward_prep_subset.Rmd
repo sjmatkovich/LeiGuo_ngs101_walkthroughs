@@ -1,0 +1,246 @@
+---
+title: "ngs101_scRNAseq_walkthrough_interlude - subset seurat object to reduce burden for later tutorials"
+author: "Scot J Matkovich; Lei Guo"
+date: "`r format(Sys.time(), '%Y-%m-%d')`"
+params:
+  base.dir: "~/projects/GSE174609_scRNA" # working directory for analysis files; subdirectories will be created
+  integr.dir: "integration_analysis" # output subdirectory under base.dir for integration results relstive to base.dir
+  annot.subdir: "cell_type_annotation" # tutorial 4 output subdirectory under base.dir
+  annotated.rds: "merged_integrated_clustered_annotated.rds" # tutorial 4 part 3 output, relative to base.dir/integr.dir
+  subset.rds: "subset_merged_integrated_clustered_annotated.rds" # relative to base.dir/integr.dir
+  seed: 42 # random seed
+  celltype.col: "final_annotation" # metadata column with cell type labels
+  cluster.col: "seurat_clusters" # metadata column with cluster IDs
+  sample.col: "sample_id" # metadata column with sample IDs
+  condition.col: "condition" # metadata column with condition labels
+  condition.levels: ["Healthy", "Post_Treatment"] # condition labels, in the same order as condition.palette
+  condition.palette: ["#2E86AB", "#F18F01"] # plot colors for each condition level
+  umap.priority: ["umap.harmony", "umap.cca", "umap.rpca", "umap.mnn", "umap"] # first reduction found is used
+  exclude.celltypes: ["Platelets"] # cell types too rare for trajectory analysis
+  downsample.fraction: 0.1 # fraction of cells kept per cell type
+  downsample.min_cells: 50 # minimum cells kept per cell type (rare types)
+  lineage.celltypes: ["CD4+ T cells", "CD8+ T cells", "T cells", "NK cells"] # cell types in the lineage analysed here
+  traj.subdir: "trajectory_slingshot" # output subdirectory under integr.dir for this tutorial
+  plot.dpi: 300 # ggsave resolution
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: hide
+editor_options:
+  markdown:
+    wrap: 80
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Description
+
+Primary source:
+
+<https://ngs101.com/how-to-analyze-single-cell-rna-seq-data-complete-beginners-guide-part-7-2-trajectory-analysis-using-slingshot/>
+
+This notebook: loads the annotated Seurat object from tutorial 4, downsamples
+each cell type, and saves the object out for use in tutorial 7-2, but also other subsequent modules for which a downsampled object is beneficial.
+
+An alternative approach could be to use Seurat v5's "sketch" facility to downsample with weighting of rarer clusters or cell types, and to perform computationally heavy procedures on the "sketch" assay. This could be explored in future implementations.
+
+## Libraries and directories
+
+```{r step1_libs_data}
+library(here)
+
+# Single-cell analysis infrastructure
+library(Seurat)
+library(SeuratObject)
+
+# Data manipulation
+library(dplyr)
+library(tidyr)
+
+# Visualization
+library(ggplot2)
+library(patchwork)
+library(RColorBrewer)
+library(viridis)
+# library(scales)
+# library(grDevices)
+
+source(here::here("helper_functions", "params_read.R"))
+params <- params_ingest()
+
+# Set working directory
+base.dir <- params$base.dir
+integr.dir <- file.path(base.dir, params$integr.dir)
+traj.dir <- file.path(integr.dir, params$traj.subdir)
+
+# Create organized output directories
+for (d in c("plots", "plots/trajectories", "plots/pseudotime", "results")) {
+  if (!dir.exists(file.path(traj.dir, d))) dir.create(file.path(traj.dir, d), recursive = TRUE)
+}
+
+# Set random seed for reproducibility
+set.seed(params$seed)
+
+# Configure plotting defaults
+theme_set(theme_classic(base_size = 12))
+
+# Column names, condition levels and colors from params
+celltype.col <- params$celltype.col
+cluster.col <- params$cluster.col
+sample.col <- params$sample.col
+condition.col <- params$condition.col
+condition.colors <- setNames(unlist(params$condition.palette), unlist(params$condition.levels))
+
+```
+
+## Load the annotated Seurat object from tutorial 4
+
+```{r step2_load_obj}
+
+# Load the complete annotated object
+annotated.file <- file.path(integr.dir, params$annotated.rds)
+cat("Reading in annotated Seurat object:", annotated.file, "\n")
+seurat_full <- readRDS(annotated.file)
+
+stopifnot(all(c(celltype.col, cluster.col, sample.col, condition.col) %in% colnames(seurat_full@meta.data)))
+
+# Verify data structure
+cat("Original dataset:\n")
+cat("  Total cells:", ncol(seurat_full), "\n")
+cat("  Total genes:", nrow(seurat_full), "\n")
+cat("  Samples:", length(unique(seurat_full@meta.data[[sample.col]])), "\n")
+cat("  Cell types:", length(unique(seurat_full@meta.data[[celltype.col]])), "\n\n")
+
+# Check cell type distribution
+cat("Cell type distribution (full dataset):\n")
+cell_type_counts <- table(seurat_full@meta.data[[celltype.col]])
+print(cell_type_counts)
+cat("\n")
+
+# Check which UMAP reduction is available
+available_reductions <- names(seurat_full@reductions)
+cat("Available reductions:", paste(available_reductions, collapse = ", "), "\n")
+```
+
+## Strategic downsampling: maintaining biological diversity
+
+Sampling a fixed fraction from every cell type keeps all cell types represented
+(sampling at random from the whole dataset can lose rare types) while reducing
+computation.
+
+```{r step3_downsample}
+
+# Set seed for reproducible downsampling
+set.seed(params$seed)
+
+# Get unique cell types and exclude rare cell types (Platelets in the article;
+# too rare)
+all_cell_types <- unique(seurat_full@meta.data[[celltype.col]])
+cell_types <- all_cell_types[!all_cell_types %in% unlist(params$exclude.celltypes)]
+
+cat("Cell types to analyze (excluding ", paste(unlist(params$exclude.celltypes), collapse = ", "), "):\n", sep = "")
+print(cell_types)
+cat("\n")
+
+# Sample a fraction from each cell type independently
+downsampled_cells <- c()
+
+for (cell_type in cell_types) {
+  # Get all cells of this type
+  cells_of_type <- colnames(seurat_full)[seurat_full@meta.data[[celltype.col]] == cell_type]
+
+  # Calculate fraction (with a minimum number of cells for rare types)
+  n_sample <- max(params$downsample.min_cells, round(length(cells_of_type) * params$downsample.fraction))
+
+  # Don't sample more cells than exist
+  n_sample <- min(n_sample, length(cells_of_type))
+
+  # Random sample
+  sampled <- sample(cells_of_type, n_sample)
+  downsampled_cells <- c(downsampled_cells, sampled)
+
+  cat(sprintf("  %s: %d → %d cells (%.1f%%)\n",
+              cell_type, length(cells_of_type), n_sample,
+              100 * n_sample / length(cells_of_type)))
+}
+
+# Create downsampled Seurat object
+seurat_subset <- subset(seurat_full, cells = downsampled_cells)
+
+cat("\n")
+cat("Downsampled dataset:\n")
+cat("  Total cells:", ncol(seurat_subset), "\n")
+cat("  Cell types retained:", length(unique(seurat_subset@meta.data[[celltype.col]])), "\n")
+cat("  Reduction from full:",
+    round(100 * (1 - ncol(seurat_subset)/ncol(seurat_full)), 1), "%\n\n")
+
+# Verify cell type representation
+cat("Cell type distribution (downsampled):\n")
+print(table(seurat_subset@meta.data[[celltype.col]]))
+```
+
+## Visualize the downsampled dataset
+
+```{r step4_overview, fig.width = 16, fig.height = 12}
+
+# Determine which UMAP to use (from Part 3 integration)
+umap_reduction <- intersect(unlist(params$umap.priority), names(seurat_subset@reductions))[1]
+if (is.na(umap_reduction)) stop("None of params$umap.priority found in object reductions: ",
+                                paste(names(seurat_subset@reductions), collapse = ", "))
+
+cat("Using UMAP reduction:", umap_reduction, "\n\n")
+
+# Create multi-panel overview
+p1 <- DimPlot(seurat_subset, reduction = umap_reduction,
+              group.by = celltype.col, label = TRUE,
+              label.size = 3.5, pt.size = 0.8, repel = TRUE) +
+  ggtitle("Cell Types (Downsampled Data)") +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        legend.position = "right")
+
+p2 <- DimPlot(seurat_subset, reduction = umap_reduction,
+              group.by = condition.col, pt.size = 0.8) +
+  ggtitle("Condition Distribution") +
+  scale_color_manual(values = condition.colors) +
+  theme(plot.title = element_text(face = "bold", size = 14))
+
+p3 <- DimPlot(seurat_subset, reduction = umap_reduction,
+              group.by = cluster.col, label = TRUE,
+              pt.size = 0.8) +
+  ggtitle("Seurat Clusters") +
+  theme(plot.title = element_text(face = "bold", size = 14),
+        legend.position = "right")
+
+# Combine plots
+p_overview <- (p1 | p2) / (p3 | plot_spacer())
+print(p_overview)
+
+ggsave(file.path(traj.dir, "plots/01_downsampled_data_overview.png"), p_overview,
+       width = 16, height = 12, dpi = params$plot.dpi)
+```
+
+## Export downsampled object
+
+```{r export_subset_seurat}
+subset.file <- file.path(integr.dir, params$subset.rds)
+saveRDS(seurat_subset, subset.file)
+```
+
+## R sessionInfo
+
+```{r export_sessionInfo}
+session.dir <- file.path(base.dir, "sessionInfo")
+if (!dir.exists(session.dir)) {
+  dir.create(session.dir, recursive = TRUE)
+}
+
+write.csv(unlist(sessionInfo()), file = file.path(session.dir, "tut7-2_slingshot_part1_sessionInfo.csv"))
+sessionInfo() |>
+  capture.output(file = file.path(session.dir, "tut7-2_slingshot_part1_sessionInfo_summary.txt"))
+
+sessionInfo()
+```
